@@ -90,6 +90,7 @@ create table quote_items (
   qty           numeric,
   price         numeric,        -- RM per pc
   notes         text not null default '',
+  material_raw  text not null default '',  -- material as quoted (migration 005)
   unique (quote_id, rfq_item_id)
 );
 

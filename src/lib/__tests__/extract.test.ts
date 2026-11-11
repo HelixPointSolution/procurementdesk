@@ -87,24 +87,26 @@ describe("mapExtraction", () => {
     expect(m.lines[0]).toMatchObject({ thicknessRaw: "18.00", heightRaw: "26.00", lengthRaw: "150.00" });
   });
 
-  it("notes a substituted grade, but not an obvious match", () => {
+  it("keeps the material each supplier quoted in its own field (client, 22 Oct)", () => {
     const m = mapExtraction({
       supplier_name: "ASCO", currency: "RM", notes: "",
       lines: [
         line({ item_number: 1, unit_price: "15", material: "MS/S275JR" }),
-        line({ item_number: 2, unit_price: "24", material: "1.2083" }),
+        line({ item_number: 2, unit_price: "24", material: " 1.2083 ", line_note: "Equivalent to STAVAX." }),
       ],
     }, ITEMS, "file");
-    expect(m.lines[0].notes).not.toMatch(/Offered/);
-    expect(m.lines[1].notes).toContain("Offered 1.2083");
+    expect(m.lines[0].materialRaw).toBe("MS/S275JR");
+    expect(m.lines[1].materialRaw).toBe("1.2083");
+    // The ✓ / ✗ check reads materialRaw; the note stays the supplier's own words.
+    expect(m.lines[1].notes).toBe("Equivalent to STAVAX.");
   });
 
-  it("does not repeat the grade when the supplier note already names it", () => {
+  it("leaves the material empty when the quotation does not name one", () => {
     const m = mapExtraction({
-      supplier_name: "WONG", currency: "RM", notes: "",
-      lines: [line({ item_number: 2, unit_price: "13.4", material: "SUS420J2", line_note: "Offered SUS420J2 for STAVAX." })],
+      supplier_name: "X", currency: "RM", notes: "", lines: [line({ item_number: 1, unit_price: "9" })],
     }, ITEMS, "file");
-    expect(m.lines[1].notes).toBe("Offered SUS420J2 for STAVAX.");
+    expect(m.lines[0].materialRaw).toBe("");
+    expect(m.lines[1].materialRaw).toBe("");
   });
 
   it("parses prices with thousands separators", () => {

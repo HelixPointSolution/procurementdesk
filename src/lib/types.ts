@@ -63,6 +63,8 @@ export interface QuoteItemRow {
   qty: number | null;
   price: number | null;
   notes: string;
+  /** Material the supplier quoted (migration 005; absent before it is run). */
+  material_raw?: string;
 }
 
 export interface QuoteAttachmentRow {

@@ -16,10 +16,12 @@ Excel improvement spec ("Procurement Desk (1).xlsx"): Next.js + Supabase
    (needs `GEMINI_API_KEY`, see Setup). Files are read one at a time; if gemini-3.8-flash is busy or rate-limited
    the reader falls back to gemini-3.7-flash, then gemini-3.5-flash, and a failed card has "Read again". Long
    screenshots are cut into overlapping pages in the browser so small print stays readable.
-   Suppliers may quote different dims (off-spec, flagged; dimension order is ignored) or skip items. Charts: As Quoted,
-   Per item (cheapest + closest size, size first, with an optional split award — one Purchase History row per
-   supplier), Normalised RM/kg, Spec Match. Claude's Choice (recommendation) vs Purchaser's Choice
-   (final) → Award writes Purchase History.
+   Suppliers may quote different dims (off-spec, flagged; dimension order is ignored), a different material
+   (checked ✓ / ✗ against the RFQ by grade name — "718 6 SIDE MILL" ≡ "718", "MIC 6" ≢ "Alcoplus 5080" — and
+   treated as off-spec), or skip items. Charts: As Quoted, Per item (material ✓ / ✗, cheapest, closest size; the
+   pick skips a wrong material, then goes by size, then price; optional split award — one Purchase History row
+   per supplier), Normalised RM/kg, Material and size match. Claude's Choice (recommendation) vs Purchaser's
+   Choice (final) → Award writes Purchase History.
 4. **Quote Comparison (General)** — simple totals comparison + per-item cheapest + award.
 5. **Supplier List** — master data: material groups → ordered suppliers (order = suggestion priority).
 6. **Purchase History** — auto-filled on award, fully editable.
@@ -33,6 +35,8 @@ Note: the Excel's Ø50×200 example says "303 kg" — that's a decimal typo; cor
 1. **Create a Supabase project** at supabase.com (the v1 project no longer exists).
 2. **Run the SQL**: Dashboard → SQL Editor → paste & run `supabase/schema.sql`,
    then `supabase/seed.sql` (loads the ~50 suppliers / 22 material groups from the Excel).
+   An existing database instead runs the files in `supabase/migrations/` it has not had yet, in order
+   (each is additive and ends with a proof query).
 3. **Disable public sign-ups**: Dashboard → Authentication → Sign In / Up →
    turn OFF "Allow new users to sign up".
 4. **Create team accounts**: Dashboard → Authentication → Users → Add user
@@ -42,6 +46,9 @@ Note: the Excel's Ø50×200 example says "303 kg" — that's a decimal typo; cor
    never prefix it with `NEXT_PUBLIC_`. Without it, uploads still attach the file and prices are typed by hand.
 6. **Configure keys**: copy Project URL + publishable (anon) key from
    Dashboard → Project Settings → API into `.env.local` (see placeholders).
+7. **Desktop icon (optional, per PC)**: open the site in Chrome or Edge, sign in once, then install it —
+   Chrome: the install icon in the address bar (or ⋮ → Cast, save and share → Install page as app);
+   Edge: ⋯ → Apps → Install this site as an app. It opens in its own window and stays signed in.
 
 ## Develop
 

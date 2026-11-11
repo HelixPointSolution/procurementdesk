@@ -13,10 +13,13 @@
  *     they are different units, and doing so silently picks the wrong winner.
  *   - A line with no usable quantity is NOT priced at zero. Zero would make
  *     that supplier the cheapest and win the award.
+ *   - A line quoting a different material than asked is off-spec, like a
+ *     wrong size (client, 22 Oct 2026: a wrong grade was picked unnoticed).
  */
 
 import { dimsMatch, sizeFit, type SizeFit, type SizeFitKind } from "./dimensions";
 import { pieceWeightKg } from "./weight";
+import { materialMatch, type MaterialMatch } from "./material";
 
 export interface InquiryItem {
   id: string;
@@ -36,6 +39,8 @@ export interface QuoteItemInput {
   qty: number | null;
   price: number | null; // RM per pc
   notes: string;
+  /** Material the supplier quoted, as written ("1.2738", "MIC 6"). */
+  materialRaw?: string;
 }
 
 export interface SupplierQuoteInput {
@@ -54,6 +59,8 @@ export interface ItemAnalysis {
   specOk: boolean;
   /** Size compared with the inquiry, ignoring dimension order. Null when not quoted. */
   fit: SizeFit | null;
+  /** Quoted material against the inquiry's. Null when not quoted. */
+  material: MaterialMatch | null;
   /** Quantity actually used for pricing (the supplier's, else the inquiry's). */
   effectiveQty: number | null;
   lineTotal: number | null;
@@ -78,6 +85,8 @@ export interface SupplierAnalysis {
   /** True when some priced line had no weight, so RM/kg is not meaningful. */
   weightIncomplete: boolean;
   issues: string[];
+  /** "Item 2: quoted P20 — asked 718", one per line with a different material. */
+  materialIssues: string[];
 }
 
 export interface ComparisonResult {
@@ -100,7 +109,7 @@ export function analyseQuotes(
       const base = {
         inquiry: inq,
         thicknessOk: false, heightOk: false, lengthOk: false, qtyOk: false,
-        specOk: false, fit: null, effectiveQty: null, lineTotal: null, lineWeightKg: null,
+        specOk: false, fit: null, material: null, effectiveQty: null, lineTotal: null, lineWeightKg: null,
       };
       if (!quoted || quoted.price == null) {
         return { ...base, quoted: null, issue: null };
@@ -117,6 +126,9 @@ export function analyseQuotes(
       const heightOk = exact || dimsMatch(inq.heightRaw, quoted.heightRaw);
       const lengthOk = exact || dimsMatch(inq.lengthRaw, quoted.lengthRaw);
       const qtyOk = quoted.qty == null || inq.qty == null || quoted.qty === inq.qty;
+      // A material the supplier did not name is not held against them.
+      const material = materialMatch(inq.materialType, quoted.materialRaw);
+      const materialOk = material !== "different";
 
       // Price at the quantity the supplier actually quoted (MOQ realities),
       // falling back to what we asked for. Never default to 0 — that would
@@ -125,8 +137,8 @@ export function analyseQuotes(
       if (effectiveQty == null) {
         return {
           ...base, quoted,
-          thicknessOk, heightOk, lengthOk, qtyOk, fit,
-          specOk: thicknessOk && heightOk && lengthOk && qtyOk,
+          thicknessOk, heightOk, lengthOk, qtyOk, fit, material,
+          specOk: thicknessOk && heightOk && lengthOk && qtyOk && materialOk,
           issue: `Item ${inquiry.indexOf(inq) + 1}: no quantity — cannot price`,
         };
       }
@@ -139,8 +151,8 @@ export function analyseQuotes(
       });
       return {
         inquiry: inq, quoted,
-        thicknessOk, heightOk, lengthOk, qtyOk, fit,
-        specOk: thicknessOk && heightOk && lengthOk && qtyOk,
+        thicknessOk, heightOk, lengthOk, qtyOk, fit, material,
+        specOk: thicknessOk && heightOk && lengthOk && qtyOk && materialOk,
         effectiveQty,
         lineTotal: quoted.price * effectiveQty,
         lineWeightKg: pcW == null ? null : pcW * effectiveQty,
@@ -158,6 +170,11 @@ export function analyseQuotes(
     if (weightIncomplete && pricedItems.length > 0) {
       issues.push("RM/kg unavailable — some lines have no computable weight");
     }
+    const materialIssues = items.flatMap((it, k) =>
+      it.material === "different"
+        ? [`Item ${k + 1}: quoted ${it.quoted?.materialRaw?.trim()} — asked ${it.inquiry.materialType.trim()}`]
+        : []
+    );
 
     return {
       supplierName: q.supplierName,
@@ -173,6 +190,7 @@ export function analyseQuotes(
       rmPerKg: !weightIncomplete && weightKg > 0 ? total / weightKg : null,
       weightIncomplete,
       issues,
+      materialIssues,
     };
   });
 
@@ -214,6 +232,9 @@ export function analyseQuotes(
   if (!recommended.fullSpec) parts.push("⚠ Not an exact spec match — confirm before ordering.");
   if (!recommended.fullCoverage)
     parts.push(`⚠ Only quotes ${recommended.quotedCount}/${inquiry.length} items — the rest need another supplier.`);
+  const wrongMaterial = candidates.filter((s) => s.materialIssues.length > 0);
+  if (wrongMaterial.length > 0)
+    parts.push(`⚠ Different material quoted by: ${wrongMaterial.map((s) => s.supplierName).join(", ")}.`);
   const offSpec = candidates.filter((s) => !s.fullSpec);
   if (offSpec.length > 0)
     parts.push(`Off-spec quotes to re-check: ${offSpec.map((s) => s.supplierName).join(", ")}.`);
@@ -232,7 +253,7 @@ export function byRmPerKg(a: SupplierAnalysis, b: SupplierAnalysis): number {
   return a.rmPerKg - b.rmPerKg;
 }
 
-/* ---------- Per item: cheapest and closest size ----------
+/* ---------- Per item: cheapest, closest size and exact material ----------
  *
  * Client, 16 Oct 2026: "go by item … 尺寸最重要" — for each item, show who is
  * cheapest and whose size is closest to what we asked, and pick per item with
@@ -240,6 +261,11 @@ export function byRmPerKg(a: SupplierAnalysis, b: SupplierAnalysis): number {
  * down), which beats an unstated size, which beats a piece that is too small
  * (cannot make the part). Within the same kind, the smaller difference wins,
  * then the lower price. The purchaser can override any pick.
+ *
+ * Client, 22 Oct 2026: the material must be checked too. A different
+ * material cannot be used for the job, so it goes to the back of the pick
+ * order whatever its size or price; at an equal size, a stated exact
+ * material beats an unstated one.
  */
 
 export interface ItemOffer {
@@ -250,26 +276,42 @@ export interface ItemOffer {
   qty: number;
   lineTotal: number;
   fit: SizeFit;
+  /** Material as quoted, and whether it is the one we asked for. */
+  materialRaw: string;
+  material: MaterialMatch;
 }
 
 export interface ItemPicks {
   inquiry: InquiryItem;
-  /** Every priced offer, preferred first (size first for material, price otherwise). */
+  /** Every priced offer, preferred first: right material, then size, then
+   *  price (material RFQs); price only for general RFQs. */
   offers: ItemOffer[];
   cheapest: ItemOffer | null;
-  /** Best size match. Null for general (non-material) RFQs. */
+  /** Best size match, whatever the material. Null for general RFQs. */
   closest: ItemOffer | null;
 }
 
 const FIT_RANK: Record<SizeFitKind, number> = { exact: 0, bigger: 1, unknown: 2, smaller: 3 };
+const MATERIAL_RANK: Record<MaterialMatch, number> = { exact: 0, unknown: 1, different: 2 };
+
+const wrongMaterial = (o: ItemOffer) => (o.material === "different" ? 1 : 0);
 
 /** Size first, then the smaller difference, then price. */
 export function bySizeThenPrice(a: ItemOffer, b: ItemOffer): number {
   return FIT_RANK[a.fit.kind] - FIT_RANK[b.fit.kind] || a.fit.deltaMm - b.fit.deltaMm || a.price - b.price;
 }
 
+/** The default pick: a usable material, then size, then a stated exact material, then price. */
+export function byMaterialSizePrice(a: ItemOffer, b: ItemOffer): number {
+  return wrongMaterial(a) - wrongMaterial(b) ||
+    FIT_RANK[a.fit.kind] - FIT_RANK[b.fit.kind] ||
+    a.fit.deltaMm - b.fit.deltaMm ||
+    MATERIAL_RANK[a.material] - MATERIAL_RANK[b.material] ||
+    a.price - b.price;
+}
+
 function byPriceThenSize(a: ItemOffer, b: ItemOffer): number {
-  return a.price - b.price || bySizeThenPrice(a, b);
+  return a.price - b.price || byMaterialSizePrice(a, b);
 }
 
 export function perItemPicks(result: ComparisonResult, inquiry: InquiryItem[], sizeMatters: boolean): ItemPicks[] {
@@ -283,14 +325,16 @@ export function perItemPicks(result: ComparisonResult, inquiry: InquiryItem[], s
         qty: a.effectiveQty,
         lineTotal: a.lineTotal,
         fit: a.fit ?? { kind: "unknown", deltaMm: 0 },
+        materialRaw: a.quoted.materialRaw?.trim() ?? "",
+        material: a.material ?? "unknown",
       }];
     });
-    offers.sort(sizeMatters ? bySizeThenPrice : byPriceThenSize);
+    offers.sort(sizeMatters ? byMaterialSizePrice : byPriceThenSize);
     return {
       inquiry: inq,
       offers,
       cheapest: offers.slice().sort(byPriceThenSize)[0] ?? null,
-      closest: sizeMatters ? offers[0] ?? null : null,
+      closest: sizeMatters ? offers.slice().sort(bySizeThenPrice)[0] ?? null : null,
     };
   });
 }

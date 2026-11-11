@@ -150,7 +150,9 @@ export function buildExtractionPrompt(
             `in our order — thickness, height, length — matching each value to our nearest dimension, but never ` +
             `change a value.`,
           `Put the material grade the supplier actually offers in material, even when it differs from ours ` +
-            `(for example 1.2083 or SUS420J2 offered for STAVAX).`,
+            `(for example 1.2083 or SUS420J2 offered for STAVAX, or ALP Alcoplus 5080 for MIC 6). Write the grade ` +
+            `as the supplier did, without form or machining words (plate, flat, 6-side milled). If the line does ` +
+            `not name a material, leave material empty — never copy ours: the purchaser checks it against our RFQ.`,
         ]
       : [`Leave material, thickness, height and length empty — these are not material items.`]),
     `If an item is marked no stock, not available, or left unpriced, include it with an empty unit_price and explain in line_note.`,
@@ -167,6 +169,8 @@ export function buildExtractionPrompt(
 
 export interface MappedLine {
   quoted: boolean;
+  /** Material grade as the supplier wrote it; "" when not stated. */
+  materialRaw: string;
   thicknessRaw: string;
   heightRaw: string;
   lengthRaw: string;
@@ -206,7 +210,7 @@ export function mapExtraction(
     noteParts.push(`Prices in ${cur}`);
   }
 
-  const lines: MappedLine[] = items.map((it, k) => {
+  const lines: MappedLine[] = items.map((_, k) => {
     // First priced line wins when the model maps two lines to one item.
     const hits = ex.lines.filter((l) => l.item_number === k + 1);
     const hit = hits.find((l) => parsePrice(l.unit_price) != null) ?? hits[0];
@@ -214,27 +218,22 @@ export function mapExtraction(
     // from our own RFQ. Suppliers change sizes, and a copied size would hide
     // that. Whatever the quotation does not state stays blank.
     if (!hit) {
-      return { quoted: false, thicknessRaw: "", heightRaw: "", lengthRaw: "", qty: "", price: "", notes: "" };
+      return { quoted: false, materialRaw: "", thicknessRaw: "", heightRaw: "", lengthRaw: "", qty: "", price: "", notes: "" };
     }
     const price = parsePrice(hit.unit_price);
     const qty = parseQty(hit.qty);
-    const offered = hit.material.trim();
-    const lineNote = hit.line_note.trim();
-    // Skip our own "Offered …" when the model's note already names the grade,
-    // or the card reads "Offered SUS420J2 · Offered SUS420J2 for STAVAX".
-    const flagGrade = offered && !sameGrade(offered, it.materialType) &&
-      !lineNote.toUpperCase().includes(offered.toUpperCase());
-    const notes = [flagGrade ? `Offered ${offered}` : "", lineNote].filter(Boolean).join(" · ");
     return {
       // A line the supplier addressed but did not price stays unticked, so it
       // cannot enter the totals — its note explains why.
       quoted: price != null,
+      // Its own field since 22 Oct 2026, checked ✓ / ✗ against our RFQ.
+      materialRaw: hit.material.trim(),
       thicknessRaw: hit.thickness.trim(),
       heightRaw: hit.height.trim(),
       lengthRaw: hit.length.trim(),
       qty: qty == null ? "" : String(qty),
       price: price == null ? "" : String(price),
-      notes,
+      notes: hit.line_note.trim(),
     };
   });
 
@@ -260,15 +259,6 @@ export function mapExtraction(
     lines,
     warnings,
   };
-}
-
-/** True when the offered grade plainly is the requested one ("MS/S275JR"
- *  answering "MS"); anything else is shown to the purchaser as "Offered …". */
-function sameGrade(offered: string, asked: string): boolean {
-  const n = (x: string) => x.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  const a = n(asked), o = n(offered);
-  if (!a || !o) return true;
-  return o.includes(a) || a.includes(o);
 }
 
 /** "Lian Giap", taken → "Lian Giap (2)". Names key the comparison, so they must be unique. */

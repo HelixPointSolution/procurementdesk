@@ -14,6 +14,8 @@
  * with "Read again", a screenshot can be pasted with Ctrl+V, a supplier's
  * message can be pasted as text, and the result ends with a per-item table —
  * cheapest and closest size, size first — with an optional split award.
+ * 22 Oct 2026: each supplier's material is checked against the RFQ's (✓ / ✗);
+ * a different material is off-spec and goes last in the per-item pick.
  *
  * Unchanged underneath: suppliers may quote different dimensions than asked
  * (off-spec, flagged) or skip items; the tool recommends ("Claude's Choice")
@@ -30,6 +32,7 @@ import {
   type ComparisonResult, type ItemPicks, type SplitPlan, type SupplierAnalysis,
 } from "@/lib/compare";
 import { sizeFitText, type SizeFit } from "@/lib/dimensions";
+import { materialMatch, type MaterialMatch } from "@/lib/material";
 import { parseQty, parsePrice } from "@/lib/num";
 import { debounce, syncRows, type SaveState } from "@/lib/persist";
 import {
@@ -42,6 +45,8 @@ import SaveIndicator from "./SaveIndicator";
 interface QuoteItemDraft {
   id?: string;
   quoted: boolean;
+  /** Material as the supplier quoted it (material RFQs). */
+  materialRaw: string;
   thicknessRaw: string;
   heightRaw: string;
   lengthRaw: string;
@@ -198,6 +203,11 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteHint, setPasteHint] = useState("");
 
+  /** quote_items.material_raw arrives with migration 005. Until it has been
+   *  run, writes leave it out so saving never breaks; true once confirmed. */
+  const materialColumn = useRef<boolean | null>(null);
+  const [materialColumnMissing, setMaterialColumnMissing] = useState(false);
+
   const knownQuoteIds = useRef<string[]>([]);
   const loading = useRef(false);
   const dirty = useRef(false);
@@ -237,6 +247,19 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
     })();
     return () => { alive = false; };
   }, [kind]);
+
+  useEffect(() => {
+    if (!isMaterial) return;
+    let alive = true;
+    supabase().from("quote_items").select("material_raw").limit(1).then(({ error }) => {
+      if (!alive) return;
+      const missing = !!error && (error.code === "42703" || /material_raw/.test(error.message));
+      materialColumn.current = !error;
+      setMaterialColumnMissing(missing);
+    });
+    return () => { alive = false; };
+  }, [isMaterial]);
+  const withMaterial = () => isMaterial && materialColumn.current === true;
 
   // ---------- load a round ----------
   const loadRfq = useCallback(async (id: string) => {
@@ -280,6 +303,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
         return qi
           ? {
               id: qi.id, quoted: true,
+              materialRaw: qi.material_raw ?? "",
               thicknessRaw: qi.thickness_raw ?? "",
               heightRaw: qi.height_raw ?? "",
               lengthRaw: qi.length_raw ?? "",
@@ -312,7 +336,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
    * still shows as the grey placeholder for reference. A blank qty is priced
    * at the inquiry qty by the comparison engine. */
   function blankQuoteItem(_it: RfqItemRow, quoted: boolean): QuoteItemDraft {
-    return { quoted, thicknessRaw: "", heightRaw: "", lengthRaw: "", qty: "", price: "", notes: "" };
+    return { quoted, materialRaw: "", thicknessRaw: "", heightRaw: "", lengthRaw: "", qty: "", price: "", notes: "" };
   }
 
   // ---------- persistence ----------
@@ -332,6 +356,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
       notes: q.notes,
     }));
 
+    const saveMaterial = isMaterial && materialColumn.current === true;
     const { ids, error } = await syncRows(sb, "quotes", headerRows, knownQuoteIds.current);
     if (error) { setSaveState("error"); setSaveError(error.message); return; }
     knownQuoteIds.current = ids;
@@ -346,6 +371,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
           ...(qi.id ? { id: qi.id } : {}),
           quote_id: quoteId,
           rfq_item_id: it.id,
+          ...(saveMaterial ? { material_raw: qi.materialRaw.trim() } : {}),
           thickness_raw: isMaterial ? qi.thicknessRaw : null,
           height_raw: isMaterial ? qi.heightRaw : null,
           length_raw: isMaterial ? qi.lengthRaw : null,
@@ -451,6 +477,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
         .map(({ l, it }) => ({
           quote_id: quoteId,
           rfq_item_id: it.id,
+          ...(withMaterial() ? { material_raw: l.materialRaw } : {}),
           thickness_raw: isMaterial ? l.thicknessRaw : null,
           height_raw: isMaterial ? l.heightRaw : null,
           length_raw: isMaterial ? l.lengthRaw : null,
@@ -691,6 +718,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
             .filter(({ qi, it }) => !!it && qi.quoted && parsePrice(qi.price) != null)
             .map(({ qi, it }) => ({
               rfqItemId: it.id,
+              materialRaw: isMaterial ? qi.materialRaw : "",
               thicknessRaw: qi.thicknessRaw,
               heightRaw: qi.heightRaw,
               lengthRaw: qi.lengthRaw,
@@ -700,7 +728,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
             })),
         }))
     );
-  }, [inquiry, items, quotes]);
+  }, [inquiry, items, quotes, isMaterial]);
 
   // Per item: material picks by size first (client, 16 Oct); general by price.
   const itemPicks = useMemo(
@@ -821,6 +849,12 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
       </div>
 
       {pageError && <div className="flag" role="alert">{pageError}</div>}
+      {materialColumnMissing && (
+        <div className="flag">
+          Materials are checked, but not saved yet: the database needs a one-time update
+          (<code>supabase/migrations/005_quote_material.sql</code>).
+        </div>
+      )}
       {rfqId && rfqStage === "pr" && (
         <div className="flag">
           This request is still a <b>Purchase Requisition</b> — it has not been sent to PR
@@ -1003,12 +1037,13 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
                       />
                     </div>
                     <div className="overflow-x-auto">
-                      <table className="w-full text-sm min-w-[640px]">
+                      <table className="w-full text-sm min-w-[760px]">
                         <thead className="text-left text-xs text-gray-500">
                           <tr>
                             <th scope="col" className="py-1 pr-2 w-16">Quoted?</th>
                             <th scope="col" className="py-1 pr-2">Item</th>
                             {isMaterial && (<>
+                              <th scope="col" className="py-1 pr-2">Material</th>
                               <th scope="col" className="py-1 pr-2">Thickness</th>
                               <th scope="col" className="py-1 pr-2">Height</th>
                               <th scope="col" className="py-1 pr-2">Length</th>
@@ -1038,6 +1073,12 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
                                   <span className="text-gray-500">{isMaterial ? it.material_type : it.description}</span>
                                 </td>
                                 {isMaterial && (<>
+                                  <TdInput
+                                    label={`${label} material`} value={qi.materialRaw} disabled={!qi.quoted}
+                                    inquiry={it.material_type}
+                                    differs={materialMatch(it.material_type, qi.materialRaw) === "different"}
+                                    onChange={(v) => setQuoteItem(i, k, { materialRaw: v })}
+                                  />
                                   <TdInput label={`${label} thickness`} value={qi.thicknessRaw} disabled={!qi.quoted} inquiry={it.thickness_raw} onChange={(v) => setQuoteItem(i, k, { thicknessRaw: v })} />
                                   <TdInput label={`${label} height`} value={qi.heightRaw} disabled={!qi.quoted} inquiry={it.height_raw} onChange={(v) => setQuoteItem(i, k, { heightRaw: v })} />
                                   <TdInput label={`${label} length`} value={qi.lengthRaw} disabled={!qi.quoted} inquiry={it.length_raw} onChange={(v) => setQuoteItem(i, k, { lengthRaw: v })} />
@@ -1142,13 +1183,15 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
 }
 
 function TdInput({
-  label, value, onChange, disabled, inquiry, placeholder, invalid,
+  label, value, onChange, disabled, inquiry, placeholder, invalid, differs: differsOverride,
 }: {
   label: string; value: string; onChange: (v: string) => void; disabled: boolean;
   inquiry?: string | null; placeholder?: string; invalid?: boolean;
+  /** Overrides the plain text comparison (materials are matched on grade). */
+  differs?: boolean;
 }) {
-  const differs =
-    inquiry != null && inquiry !== "" && value.trim() !== "" && value.trim() !== inquiry.trim();
+  const differs = differsOverride ??
+    (inquiry != null && inquiry !== "" && value.trim() !== "" && value.trim() !== inquiry.trim());
   return (
     <td className="py-1 pr-2">
       <input
@@ -1196,7 +1239,9 @@ function Chart1({
                   {s.items.map((it, i) => (
                     <td key={i}>
                       {it.quoted?.price != null ? rm(it.quoted.price) : <span className="text-gray-400">not quoted</span>}
-                      {it.quoted && !it.specOk && isMaterial && <span title="off-spec" className="miss"> ⚠</span>}
+                      {it.quoted && !it.specOk && isMaterial && (
+                        <span title={it.material === "different" ? "different material" : "off-spec"} className="miss"> ⚠</span>
+                      )}
                     </td>
                   ))}
                   <td className="font-bold">{rm(s.total)}</td>
@@ -1210,10 +1255,11 @@ function Chart1({
           </tbody>
         </table>
       </div>
-      {result.suppliers.some((s) => s.issues.length > 0) && (
+      {result.suppliers.some((s) => s.issues.length + s.materialIssues.length > 0) && (
         <div className="flag">
           {result.suppliers.flatMap((s) =>
-            s.issues.map((m) => <div key={s.supplierName + m}><b>{s.supplierName}</b> — {m}</div>)
+            [...s.materialIssues.map((m) => `✗ ${m}`), ...s.issues]
+              .map((m) => <div key={s.supplierName + m}><b>{s.supplierName}</b> — {m}</div>)
           )}
         </div>
       )}
@@ -1265,7 +1311,7 @@ function Chart2({ result }: { result: ComparisonResult }) {
 function Chart3({ result, items }: { result: ComparisonResult; items: RfqItemRow[] }) {
   return (
     <div>
-      <div className="chart-title">Closest to what we asked (size match)</div>
+      <div className="chart-title">Closest to what we asked (material and size match)</div>
       {items.map((it, k) => (
         <div key={it.id} className="mb-4">
           <div className="hint mb-1">
@@ -1276,6 +1322,7 @@ function Chart3({ result, items }: { result: ComparisonResult; items: RfqItemRow
               <thead>
                 <tr>
                   <th scope="col">Supplier</th>
+                  <th scope="col">Material</th>
                   <th scope="col">Thickness</th>
                   <th scope="col">Height</th>
                   <th scope="col">Length</th>
@@ -1286,6 +1333,7 @@ function Chart3({ result, items }: { result: ComparisonResult; items: RfqItemRow
               <tbody>
                 <tr className="inq-row">
                   <td className="font-medium">🎯 Your inquiry</td>
+                  <td>{it.material_type}</td>
                   <td>{it.thickness_raw}</td>
                   <td>{it.height_raw}</td>
                   <td>{it.length_raw}</td>
@@ -1298,7 +1346,7 @@ function Chart3({ result, items }: { result: ComparisonResult; items: RfqItemRow
                     return (
                       <tr key={s.supplierName} className="text-gray-400">
                         <td>{s.supplierName}</td>
-                        <td colSpan={5}>not quoted</td>
+                        <td colSpan={6}>not quoted</td>
                       </tr>
                     );
                   }
@@ -1306,11 +1354,20 @@ function Chart3({ result, items }: { result: ComparisonResult; items: RfqItemRow
                     <td className={ok ? "match" : "miss"}>{v || "—"} {ok ? "✓" : "✗"}</td>
                   );
                   const missing: string[] = [];
+                  if (a.material === "different") missing.push("different material");
                   if (a.fit && a.fit.kind !== "exact") missing.push(sizeFitText(a.fit));
                   if (!a.qtyOk) missing.push("qty differs");
                   return (
                     <tr key={s.supplierName}>
                       <td className="font-medium">{s.supplierName}</td>
+                      {a.material === "unknown"
+                        ? <td className="text-gray-500">{a.quoted.materialRaw?.trim() || "not stated"}</td>
+                        : (
+                          // Client, 22 Oct: material right / wrong in green / red.
+                          <td className={a.material === "exact" ? "match" : "font-bold text-red-700"}>
+                            {a.quoted.materialRaw?.trim()} {a.material === "exact" ? "✓" : "✗"}
+                          </td>
+                        )}
                       {mark(a.thicknessOk, a.quoted.thicknessRaw)}
                       {mark(a.heightOk, a.quoted.heightRaw)}
                       {mark(a.lengthOk, a.quoted.lengthRaw)}
@@ -1327,6 +1384,28 @@ function Chart3({ result, items }: { result: ComparisonResult; items: RfqItemRow
         </div>
       ))}
     </div>
+  );
+}
+
+function materialText(match: MaterialMatch, raw: string): string {
+  if (match === "exact") return `✓ ${raw}`;
+  if (match === "different") return `✗ ${raw}`;
+  return raw ? raw : "material not stated";
+}
+
+function MaterialBadge({ match, raw }: { match: MaterialMatch; raw: string }) {
+  const tone = {
+    exact: "bg-green-100 text-green-800",
+    different: "bg-red-100 text-red-800",
+    unknown: "bg-gray-100 text-gray-600",
+  }[match];
+  return (
+    <span
+      className={`inline-block rounded px-1.5 py-0.5 text-xs font-medium whitespace-nowrap ${tone}`}
+      title={match === "exact" ? "Material we asked for" : match === "different" ? "Not the material we asked for" : "Supplier did not state the material"}
+    >
+      {materialText(match, raw)}
+    </span>
   );
 }
 
@@ -1367,10 +1446,12 @@ function PerItem({
   const sameCoverage = one != null && one.quotedCount === covered && plan.uncovered.length === 0;
   return (
     <div>
-      <div className="chart-title">{isMaterial ? "Per item — cheapest and closest size" : "Per item — cheapest"}</div>
+      <div className="chart-title">
+        {isMaterial ? "Per item — cheapest, closest size and exact material" : "Per item — cheapest"}
+      </div>
       <p className="hint mb-1">
         {isMaterial
-          ? "For each item: who is cheapest, and whose size is closest to what we asked. The pick follows the size (exact first, then the nearest bigger piece); change it if you prefer."
+          ? "For each item: whether each supplier quoted the material we asked for (✓ / ✗), who is cheapest, and whose size is closest. The pick skips a wrong material, then follows the size (exact first, then the nearest bigger piece), then the price; change it if you prefer."
           : "For each item: who is cheapest. Change the pick if you prefer another supplier."}
       </p>
       <div className="overflow-x-auto tbl-wrap">
@@ -1378,6 +1459,7 @@ function PerItem({
           <thead>
             <tr>
               <th scope="col">Item</th>
+              {isMaterial && <th scope="col">Material</th>}
               <th scope="col">Cheapest</th>
               {isMaterial && <th scope="col">Closest size</th>}
               <th scope="col">Pick</th>
@@ -1397,6 +1479,19 @@ function PerItem({
                     <b>Item {k + 1}</b>
                     <div className="text-xs text-gray-500">{spec}{it?.qty != null ? ` · ${it.qty} pcs` : ""}</div>
                   </td>
+                  {isMaterial && (
+                    <td className="min-w-48">
+                      {p.offers.length === 0 ? <span className="text-gray-400">—</span> : (
+                        <div className="space-y-1">
+                          {p.offers.map((of) => (
+                            <div key={of.supplierName}>
+                              {of.supplierName} <MaterialBadge match={of.material} raw={of.materialRaw} />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                  )}
                   <td>
                     {p.cheapest
                       ? <>{p.cheapest.supplierName} <span className="text-gray-500 whitespace-nowrap">({rm(p.cheapest.price)}/pc)</span></>
@@ -1415,11 +1510,12 @@ function PerItem({
                         aria-label={`Supplier for item ${k + 1}`}
                         value={o.supplierName}
                         onChange={(e) => onPick(p.inquiry.id, e.target.value)}
-                        className="fld text-sm max-w-72"
+                        className="fld text-sm max-w-56"
                       >
                         {p.offers.map((of) => (
                           <option key={of.supplierName} value={of.supplierName}>
-                            {of.supplierName} — {rm(of.price)}{isMaterial ? ` · ${sizeFitText(of.fit)}` : ""}
+                            {of.supplierName} — {rm(of.price)}
+                            {isMaterial ? ` · ${sizeFitText(of.fit)} · ${materialText(of.material, of.materialRaw)}` : ""}
                           </option>
                         ))}
                       </select>

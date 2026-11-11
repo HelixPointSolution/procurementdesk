@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import AuthGate from "@/components/AuthGate";
@@ -17,6 +17,13 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "Helix Point — Procurement Desk",
   description: "RFQ · Quote Comparison · Purchase History",
+  // Desktop / home-screen install (see app/manifest.ts).
+  icons: { apple: "/icons/apple-icon-180.png" },
+  appleWebApp: { title: "Procurement Desk", capable: true },
+};
+
+export const viewport: Viewport = {
+  themeColor: "#0b5cff",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
