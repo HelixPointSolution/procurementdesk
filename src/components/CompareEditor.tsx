@@ -34,7 +34,7 @@ import {
 import { sizeFitText, type SizeFit } from "@/lib/dimensions";
 import { materialMatch, type MaterialMatch } from "@/lib/material";
 import { parseQty, parsePrice } from "@/lib/num";
-import { debounce, syncRows, type SaveState } from "@/lib/persist";
+import { debounce, serialQueue, syncRows, type SaveState } from "@/lib/persist";
 import {
   mapExtraction, nameFromFilename, uniqueSupplierName,
   type Extraction, type MappedLine,
@@ -60,7 +60,8 @@ interface QuoteDraft {
   supplierName: string;
   notes: string;
   items: QuoteItemDraft[]; // parallel to rfq items
-  knownItemIds: string[];
+  /** Client identity, stable from creation (the server id once loaded). */
+  key: string;
   attachments: QuoteAttachmentRow[];
   /** Things to double-check after automatic reading. Not persisted. */
   warnings: string[];
@@ -84,6 +85,62 @@ interface StoredFile {
   filename: string;
   mime: string;
   size: number;
+}
+
+/** What one save needs to know about the RFQ it belongs to. Replaced when
+ *  another RFQ is opened, so a save still running for the previous one can
+ *  never diff against — and delete — the quotes now on screen. Saves run one
+ *  at a time (see serialQueue and the matching note in RfqEditor). */
+interface CompareSession {
+  rfqId: string;
+  knownQuoteIds: string[];
+  /** Line ids on the server, per quote key. */
+  knownItems: Map<string, string[]>;
+  /** Server id per quote key, and per lineKey(quote key, RFQ item id). */
+  idByKey: Map<string, string>;
+}
+
+const lineKey = (quoteKey: string, rfqItemId: string) => `${quoteKey}|${rfqItemId}`;
+
+function newCompareSession(rfqId: string, quotes: QuoteDraft[], its: RfqItemRow[]): CompareSession {
+  const sess: CompareSession = { rfqId, knownQuoteIds: [], knownItems: new Map(), idByKey: new Map() };
+  for (const q of quotes) {
+    if (!q.id) continue;
+    sess.knownQuoteIds.push(q.id);
+    sess.idByKey.set(q.key, q.id);
+    const lineIds: string[] = [];
+    q.items.forEach((qi, k) => {
+      if (!qi.id || !its[k]) return;
+      lineIds.push(qi.id);
+      sess.idByKey.set(lineKey(q.key, its[k].id), qi.id);
+    });
+    sess.knownItems.set(q.key, lineIds);
+  }
+  return sess;
+}
+
+/** Give quotes and lines their server ids from a save. Same array when
+ *  nothing changed — a fresh array would refire autosave. */
+function applyQuoteIds(ids: ReadonlyMap<string, string>, its: RfqItemRow[]) {
+  return (prev: QuoteDraft[]) => {
+    let changed = false;
+    const next = prev.map((q) => {
+      const qid = ids.get(q.key);
+      let linesChanged = false;
+      const lines = q.items.map((qi, k) => {
+        const it = its[k];
+        if (!it || !qi.quoted) return qi;
+        const id = ids.get(lineKey(q.key, it.id));
+        if (!id || id === qi.id) return qi;
+        linesChanged = true;
+        return { ...qi, id };
+      });
+      if ((!qid || qid === q.id) && !linesChanged) return q;
+      changed = true;
+      return { ...q, ...(qid ? { id: qid } : {}), items: linesChanged ? lines : q.items };
+    });
+    return changed ? next : prev;
+  };
 }
 
 const ATTACH_BUCKET = "quotation-files";
@@ -208,7 +265,9 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
   const materialColumn = useRef<boolean | null>(null);
   const [materialColumnMissing, setMaterialColumnMissing] = useState(false);
 
-  const knownQuoteIds = useRef<string[]>([]);
+  /** The RFQ on screen, as saves see it. */
+  const session = useRef<CompareSession>(newCompareSession("", [], []));
+  const saveQueue = useMemo(() => serialQueue(), []);
   const loading = useRef(false);
   const dirty = useRef(false);
   /** Supplier names claimed by uploads still in flight, so two parallel
@@ -273,7 +332,10 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
     setCardStatusMap({});
     setSaveState("idle");
     setJobs([]);
-    if (!id) { setItems([]); setQuotes([]); loading.current = false; return; }
+    if (!id) {
+      session.current = newCompareSession("", [], []);
+      setItems([]); setQuotes([]); loading.current = false; return;
+    }
 
     const sb = supabase();
     // Compare works on the PR REVIEW copy only — the buyer-corrected items.
@@ -291,13 +353,13 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
     const rfqItems = (its as RfqItemRow[]) ?? [];
     setItems(rfqItems);
     type QuoteWithItems = QuoteRow & { quote_items: QuoteItemRow[]; quote_attachments?: QuoteAttachmentRow[] };
-    const loaded = ((qs ?? []) as QuoteWithItems[]).map((q) => ({
+    const loaded = ((qs ?? []) as QuoteWithItems[]).map((q): QuoteDraft => ({
       id: q.id,
+      key: q.id,
       supplierName: q.supplier_name,
       notes: q.notes,
       warnings: [],
       attachments: (q.quote_attachments ?? []).slice().sort((a, b) => a.uploaded_at.localeCompare(b.uploaded_at)),
-      knownItemIds: q.quote_items.map((x) => x.id),
       items: rfqItems.map((it) => {
         const qi = q.quote_items.find((x) => x.rfq_item_id === it.id);
         return qi
@@ -314,7 +376,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
           : blankQuoteItem(it, false);
       }),
     }));
-    knownQuoteIds.current = loaded.map((q) => q.id as string);
+    session.current = newCompareSession(id, loaded, rfqItems);
     setQuotes(loaded);
     setPageError("");
     setTimeout(() => { loading.current = false; }, 0);
@@ -340,35 +402,50 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
   }
 
   // ---------- persistence ----------
-  const persist = useCallback(async (rid: string, qs: QuoteDraft[]) => {
-    if (!rid) return;
+  /**
+   * Save one RFQ's quotes. Queued: never runs alongside another save.
+   * `useLatest` (autosave) saves the quotes on screen when the save actually
+   * starts; a save whose RFQ is no longer on screen writes its own snapshot
+   * to its own RFQ and leaves the screen alone.
+   */
+  const persist = useCallback((sess: CompareSession, snapshot: QuoteDraft[], useLatest = false) => saveQueue(async () => {
+    if (!sess.rfqId) return;
+    const live = () => sess === session.current;
+    const fail = (message: string) => { if (live()) { setSaveState("error"); setSaveError(message); } };
+    const qs = useLatest && live() ? quotesRef.current : snapshot;
     const sb = supabase();
-    setSaveState("saving");
+    if (live()) setSaveState("saving");
 
     const named = qs.filter((q) => q.supplierName.trim() !== "");
-    const headerRows = named.map((q) => ({
-      ...(q.id ? { id: q.id } : {}),
-      rfq_id: rid,
-      supplier_name: q.supplierName.trim(),
-      supplier_id: suppliers.find(
-        (s) => s.name.toLowerCase() === q.supplierName.trim().toLowerCase()
-      )?.id ?? null,
-      notes: q.notes,
-    }));
+    const headerRows = named.map((q) => {
+      const id = sess.idByKey.get(q.key) ?? q.id;
+      return {
+        ...(id ? { id } : {}),
+        rfq_id: sess.rfqId,
+        supplier_name: q.supplierName.trim(),
+        supplier_id: suppliers.find(
+          (s) => s.name.toLowerCase() === q.supplierName.trim().toLowerCase()
+        )?.id ?? null,
+        notes: q.notes,
+      };
+    });
 
     const saveMaterial = isMaterial && materialColumn.current === true;
-    const { ids, error } = await syncRows(sb, "quotes", headerRows, knownQuoteIds.current);
-    if (error) { setSaveState("error"); setSaveError(error.message); return; }
-    knownQuoteIds.current = ids;
+    const { ids, error } = await syncRows(sb, "quotes", headerRows, sess.knownQuoteIds);
+    if (error) return fail(error.message);
+    sess.knownQuoteIds = ids;
+    named.forEach((q, n) => sess.idByKey.set(q.key, ids[n]));
 
     for (let n = 0; n < named.length; n++) {
       const q = named[n];
       const quoteId = ids[n];
-      const rows = q.items
+      const lines = q.items
         .map((qi, k) => ({ qi, it: items[k] }))
-        .filter(({ qi, it }) => qi.quoted && !!it)
-        .map(({ qi, it }) => ({
-          ...(qi.id ? { id: qi.id } : {}),
+        .filter(({ qi, it }) => qi.quoted && !!it);
+      const rows = lines.map(({ qi, it }) => {
+        const id = sess.idByKey.get(lineKey(q.key, it.id)) ?? qi.id;
+        return {
+          ...(id ? { id } : {}),
           quote_id: quoteId,
           rfq_item_id: it.id,
           ...(saveMaterial ? { material_raw: qi.materialRaw.trim() } : {}),
@@ -378,38 +455,26 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
           qty: parseQty(qi.qty),
           price: parsePrice(qi.price),
           notes: qi.notes,
-        }));
-      const res = await syncRows(sb, "quote_items", rows, q.knownItemIds);
-      if (res.error) { setSaveState("error"); setSaveError(res.error.message); return; }
-      q.knownItemIds = res.ids;
-      let c = 0;
-      q.items.forEach((qi) => { if (qi.quoted && !qi.id) qi.id = res.ids[c]; if (qi.quoted) c++; });
+        };
+      });
+      const res = await syncRows(sb, "quote_items", rows, sess.knownItems.get(q.key) ?? []);
+      if (res.error) return fail(res.error.message);
+      sess.knownItems.set(q.key, res.ids);
+      lines.forEach(({ it }, j) => sess.idByKey.set(lineKey(q.key, it.id), res.ids[j]));
     }
 
-    // Attach new header ids so the next save updates rather than re-inserts.
-    // Return the SAME array when nothing changed — always returning a new one
-    // changes `quotes` identity, refiring the autosave effect in a loop.
-    setQuotes((prev) => {
-      let n = 0;
-      let changed = false;
-      const next = prev.map((q) => {
-        if (q.supplierName.trim() === "") return q;
-        const id = ids[n++];
-        if (q.id === id) return q;
-        changed = true;
-        return { ...q, id };
-      });
-      return changed ? next : prev;
-    });
-    setSaveState("saved");
-    setSaveError("");
-  }, [items, isMaterial, suppliers]);
+    if (live()) {
+      setQuotes(applyQuoteIds(new Map(sess.idByKey), items));
+      setSaveState("saved");
+      setSaveError("");
+    }
+  }), [items, isMaterial, suppliers, saveQueue]);
 
   /* The timer is created once and stays free of refs and state; every guard
    * lives in the effect below, which may read refs legitimately. */
   const autosave = useMemo(
     () => debounce(
-      (save: typeof persist, rid: string, qs: QuoteDraft[]) => save(rid, qs),
+      (save: typeof persist, sess: CompareSession, qs: QuoteDraft[]) => save(sess, qs, true),
       800
     ),
     []
@@ -420,10 +485,11 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
     // Cleared on scheduling — see the matching note in RfqEditor: a settled
     // state must never resave, or attaching ids would loop.
     dirty.current = false;
-    autosave(persist, rfqId, quotes);
+    autosave(persist, session.current, quotes);
   }, [quotes, rfqId, autosave, persist]);
 
-  useEffect(() => () => autosave.cancel(), [autosave]);
+  // Leaving the tab: write the last edits instead of dropping them.
+  useEffect(() => () => autosave.flush(), [autosave]);
 
   function touch() { dirty.current = true; }
 
@@ -435,7 +501,10 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
    *  to end. Writes the quote straight to the database (header, lines,
    *  attachments) and only then adds the finished card to state, so a
    *  half-read file never shows up as a card. */
-  async function processSubmission(key: string, rid: string, its: RfqItemRow[], original: File, nameHint?: string) {
+  async function processSubmission(
+    key: string, sess: CompareSession, its: RfqItemRow[], original: File, nameHint?: string
+  ) {
+    const rid = sess.rfqId;
     setJob(key, { status: "working", message: "Preparing…" });
     const sb = supabase();
     const stored = await storeFiles(rid, [original], (message) => setJob(key, { message }));
@@ -459,7 +528,8 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
 
     setJob(key, { message: "Saving…" });
     let quoteId = "";
-    try {
+    // In the save queue, so an autosave can never run halfway through this.
+    await saveQueue(async () => { try {
       const { data: userData } = await sb.auth.getUser();
       const who = userData.user?.email ?? "";
       const { data: qrow, error: qErr } = await sb.from("quotes").insert({
@@ -505,10 +575,13 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
         notes: mapped.notes,
         warnings: mapped.warnings,
         attachments: atts as QuoteAttachmentRow[],
-        knownItemIds: [...idByItem.values()],
+        key: quoteId,
         items: its.map((it, k) => ({ ...mapped.lines[k], id: idByItem.get(it.id) })),
       };
-      knownQuoteIds.current = [...knownQuoteIds.current, quoteId];
+      sess.knownQuoteIds = [...sess.knownQuoteIds, quoteId];
+      sess.idByKey.set(quoteId, quoteId);
+      sess.knownItems.set(quoteId, [...idByItem.values()]);
+      idByItem.forEach((lineId, rfqItemId) => sess.idByKey.set(lineKey(quoteId, rfqItemId), lineId));
       // The next queued file starts before React re-renders; let it see this name.
       quotesRef.current = [...quotesRef.current, card];
       // Appended without touch(): it is already saved, so no autosave is needed.
@@ -525,7 +598,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
       setJob(key, { status: "error", message: "Could not save: " + (e instanceof Error ? e.message : "unknown error") });
     } finally {
       reservedNames.current.delete(supplierName);
-    }
+    } });
   }
 
   /** Read a saved card's files again — after a busy or failed read, or after
@@ -588,12 +661,12 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
 
   function handleFiles(list: FileList | File[] | null, nameHint?: string) {
     if (!list || !rfqId || rfqStage === "pr") return;
-    const rid = rfqId;
+    const sess = session.current;
     const its = items;
     for (const f of Array.from(list)) {
       const key = crypto.randomUUID();
       setJobs((prev) => [...prev, { key, filename: f.name, status: "waiting", message: "Waiting — quotations are read one at a time…" }]);
-      enqueue(() => processSubmission(key, rid, its, f, nameHint));
+      enqueue(() => processSubmission(key, sess, its, f, nameHint));
     }
   }
 
@@ -659,7 +732,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
   function addQuote() {
     touch();
     setQuotes((prev) => [...prev, {
-      supplierName: "", notes: "", knownItemIds: [], attachments: [], warnings: [],
+      key: crypto.randomUUID(), supplierName: "", notes: "", attachments: [], warnings: [],
       items: items.map((it) => blankQuoteItem(it, true)),
     }]);
   }
@@ -832,7 +905,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
           <select
             id="cmp-rfq"
             value={rfqId}
-            onChange={(e) => loadRfq(e.target.value)}
+            onChange={(e) => { autosave.flush(); loadRfq(e.target.value); }}
             disabled={working}
             title={working ? "Wait until the quotations have been read" : undefined}
             className="fld min-w-56 disabled:opacity-60"
@@ -845,7 +918,7 @@ export default function CompareEditor({ kind }: { kind: RfqKind }) {
             ))}
           </select>
         </div>
-        {rfqId && <SaveIndicator state={saveState} error={saveError} onRetry={() => persist(rfqId, quotes)} />}
+        {rfqId && <SaveIndicator state={saveState} error={saveError} onRetry={() => persist(session.current, quotes, true)} />}
       </div>
 
       {pageError && <div className="flag" role="alert">{pageError}</div>}

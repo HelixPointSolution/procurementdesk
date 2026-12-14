@@ -11,6 +11,12 @@
  * Both blocks persist through syncRows() with a `stage` column, so rfq_items.id
  * stays stable and the supplier quotes referencing review items survive edits.
  * See src/lib/persist.ts for why that matters.
+ *
+ * Saves run one at a time (serialQueue) on the latest items, and each belongs
+ * to an EditSession — the RFQ it started on. Client, Dec 2026: a PR showed 2
+ * items while its PR Review had 3. Two autosaves had overlapped on a slow
+ * line; the older deleted the row the newer had just inserted, and every
+ * later edit to that item "saved" into nothing.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -21,7 +27,7 @@ import { useSupplierData } from "@/lib/useSupplierData";
 import { suggestSuppliers } from "@/lib/supplierMatch";
 import { parseQty } from "@/lib/num";
 import { looksLikeRoundStock } from "@/lib/weight";
-import { debounce, syncRows, type SaveState } from "@/lib/persist";
+import { debounce, serialQueue, syncRows, type SaveState } from "@/lib/persist";
 import SaveIndicator from "./SaveIndicator";
 import {
   buildGeneralEmail, buildMaterialEmail, gmailComposeUrl, mailtoUrl,
@@ -29,6 +35,8 @@ import {
 } from "@/lib/email";
 
 interface ItemDraft {
+  /** Client identity, stable from the moment the line is added. */
+  key: string;
   /** Server id; absent until the row has been inserted. */
   id?: string;
   materialType: string;
@@ -40,10 +48,35 @@ interface ItemDraft {
   itemRef: string;
 }
 
-const BLANK: ItemDraft = {
-  materialType: "", description: "", thicknessRaw: "", heightRaw: "",
-  lengthRaw: "", qty: "", itemRef: "",
-};
+/** A new, empty line with its own key. */
+function blankItem(): ItemDraft {
+  return {
+    key: crypto.randomUUID(),
+    materialType: "", description: "", thicknessRaw: "", heightRaw: "",
+    lengthRaw: "", qty: "", itemRef: "",
+  };
+}
+
+/** What one save needs to know about the RFQ it belongs to. Replaced when
+ *  another RFQ is opened, so a save still running for the previous RFQ can
+ *  never diff against — and delete — the rows of the one now on screen. */
+interface EditSession {
+  rfqId: string | null;
+  knownPr: string[];
+  knownReview: string[];
+  /** Server id per item key, filled in as each save inserts rows. */
+  idByKey: Map<string, string>;
+}
+
+function newSession(rfqId: string | null, pr: ItemDraft[], review: ItemDraft[]): EditSession {
+  const ids = (items: ItemDraft[]) => items.map((x) => x.id).filter((x): x is string => !!x);
+  return {
+    rfqId,
+    knownPr: ids(pr),
+    knownReview: ids(review),
+    idByKey: new Map([...pr, ...review].filter((x) => x.id).map((x) => [x.key, x.id as string])),
+  };
+}
 
 function todaySubject() {
   const d = new Date();
@@ -53,6 +86,7 @@ function todaySubject() {
 
 function rowToDraft(it: RfqItemRow): ItemDraft {
   return {
+    key: it.id,
     id: it.id,
     materialType: it.material_type ?? "",
     description: it.description ?? "",
@@ -69,14 +103,16 @@ function hasContent(it: ItemDraft): boolean {
     it.lengthRaw || it.qty || it.itemRef);
 }
 
-/** Same array when no id was attached — a fresh array would refire autosave. */
-function attachIds(ids: string[]) {
+/** Give each line its server id, by key. Same array when nothing changed —
+ *  a fresh array would refire autosave. */
+function applyIds(ids: ReadonlyMap<string, string>) {
   return (prev: ItemDraft[]) => {
     let changed = false;
-    const next = prev.map((it, i) => {
-      if (it.id) return it;
+    const next = prev.map((it) => {
+      const id = ids.get(it.key);
+      if (!id || id === it.id) return it;
       changed = true;
-      return { ...it, id: ids[i] };
+      return { ...it, id };
     });
     return changed ? next : prev;
   };
@@ -90,7 +126,7 @@ export default function RfqEditor({ kind }: { kind: RfqKind }) {
   const [currentId, setCurrentId] = useState<string | null>(null);
   const [stage, setStage] = useState<RfqStage>("pr");
   const [subject, setSubject] = useState("");
-  const [prItems, setPrItems] = useState<ItemDraft[]>([{ ...BLANK }]);
+  const [prItems, setPrItems] = useState<ItemDraft[]>(() => [blankItem()]);
   const [reviewItems, setReviewItems] = useState<ItemDraft[]>([]);
   const [recipients, setRecipients] = useState("");
   const [preview, setPreview] = useState<BuiltEmail | null>(null);
@@ -99,9 +135,12 @@ export default function RfqEditor({ kind }: { kind: RfqKind }) {
   const [listError, setListError] = useState("");
   const [copied, setCopied] = useState(false);
 
-  /** Server ids last seen per stage, for delete detection. */
-  const knownPrIds = useRef<string[]>([]);
-  const knownReviewIds = useRef<string[]>([]);
+  /** The RFQ on screen, as saves see it. */
+  const session = useRef<EditSession>({ rfqId: null, knownPr: [], knownReview: [], idByKey: new Map() });
+  /** Committed state, for a queued autosave to save what is on screen NOW. */
+  const latest = useRef({ subject, stage, prItems, reviewItems });
+  useEffect(() => { latest.current = { subject, stage, prItems, reviewItems }; });
+  const saveQueue = useMemo(() => serialQueue(), []);
   /** Suppress autosave while programmatically loading. */
   const loading = useRef(false);
   /** Set by touch() on any user edit; cleared when a save is dispatched. */
@@ -133,56 +172,76 @@ export default function RfqEditor({ kind }: { kind: RfqKind }) {
     item_ref: it.itemRef,
   }), [isMaterial]);
 
-  const persist = useCallback(async (
-    id: string | null, subj: string, st: RfqStage,
-    pr: ItemDraft[], review: ItemDraft[], sentAt: string | null
-  ): Promise<string | null> => {
+  /**
+   * Save one RFQ. Queued: never runs alongside another save. `useLatest`
+   * (autosave) saves what is on screen when the save actually starts, not
+   * when it was scheduled; explicit saves (Send to PR Review) pass exactly
+   * what to write. A save whose RFQ is no longer on screen writes its own
+   * snapshot to its own RFQ and leaves the screen alone.
+   */
+  const persist = useCallback((
+    sess: EditSession, subj: string, st: RfqStage,
+    pr: ItemDraft[], review: ItemDraft[], sentAt: string | null, useLatest = false
+  ): Promise<string | null> => saveQueue(async () => {
+    const live = () => sess === session.current;
+    if (useLatest && live()) {
+      ({ subject: subj, stage: st, prItems: pr, reviewItems: review } = latest.current);
+    }
+    const fail = (message: string) => {
+      if (live()) { setSaveState("error"); setSaveError(message); }
+      return null;
+    };
     const sb = supabase();
-    setSaveState("saving");
-    let rfqId = id;
+    if (live()) setSaveState("saving");
 
     const header = { subject: subj, stage: st, ...(sentAt ? { sent_to_review_at: sentAt } : {}) };
-    if (rfqId) {
-      const { error } = await sb.from("rfqs").update(header).eq("id", rfqId);
-      if (error) { setSaveState("error"); setSaveError(error.message); return null; }
+    if (sess.rfqId) {
+      const { error } = await sb.from("rfqs").update(header).eq("id", sess.rfqId);
+      if (error) return fail(error.message);
     } else {
       const { data: userData } = await sb.auth.getUser();
       const { data, error } = await sb.from("rfqs")
         .insert({ kind, ...header, created_by: userData.user?.email ?? "" })
         .select("id").single();
-      if (error || !data) {
-        setSaveState("error"); setSaveError(error?.message ?? "could not create RFQ");
-        return null;
-      }
-      rfqId = data.id as string;
-      setCurrentId(rfqId);
+      if (error || !data) return fail(error?.message ?? "could not create RFQ");
+      sess.rfqId = data.id as string;
+      if (live()) setCurrentId(sess.rfqId);
     }
+    const rfqId = sess.rfqId;
 
-    const prRes = await syncRows(sb, "rfq_items",
-      pr.map((it, i) => toRow(it, i, rfqId as string, "pr")), knownPrIds.current);
-    if (prRes.error) { setSaveState("error"); setSaveError(prRes.error.message); return null; }
-    knownPrIds.current = prRes.ids;
-    setPrItems(attachIds(prRes.ids));
+    // A line added before the previous save finished has its id in the
+    // session map, not yet on the line itself.
+    const rowsFor = (items: ItemDraft[], stg: RfqStage) =>
+      items.map((it, i) => toRow({ ...it, id: sess.idByKey.get(it.key) ?? it.id }, i, rfqId, stg));
 
-    const rvRes = await syncRows(sb, "rfq_items",
-      review.map((it, i) => toRow(it, i, rfqId as string, "review")), knownReviewIds.current);
-    if (rvRes.error) { setSaveState("error"); setSaveError(rvRes.error.message); return null; }
-    knownReviewIds.current = rvRes.ids;
-    setReviewItems(attachIds(rvRes.ids));
+    const prRes = await syncRows(sb, "rfq_items", rowsFor(pr, "pr"), sess.knownPr);
+    if (prRes.error) return fail(prRes.error.message);
+    sess.knownPr = prRes.ids;
+    pr.forEach((it, i) => sess.idByKey.set(it.key, prRes.ids[i]));
 
-    setSaveState("saved");
-    setSaveError("");
+    const rvRes = await syncRows(sb, "rfq_items", rowsFor(review, "review"), sess.knownReview);
+    if (rvRes.error) return fail(rvRes.error.message);
+    sess.knownReview = rvRes.ids;
+    review.forEach((it, i) => sess.idByKey.set(it.key, rvRes.ids[i]));
+
+    if (live()) {
+      const ids = new Map(sess.idByKey);
+      setPrItems(applyIds(ids));
+      setReviewItems(applyIds(ids));
+      setSaveState("saved");
+      setSaveError("");
+    }
     loadList();
     return rfqId;
-  }, [kind, loadList, toRow]);
+  }), [kind, loadList, toRow, saveQueue]);
 
   /* The timer is created once and stays free of refs and state; every guard
    * lives in the effect below, which may read refs legitimately. */
   const autosave = useMemo(
     () => debounce((
-      save: typeof persist, id: string | null, subj: string, st: RfqStage,
+      save: typeof persist, sess: EditSession, subj: string, st: RfqStage,
       pr: ItemDraft[], review: ItemDraft[]
-    ) => save(id, subj, st, pr, review, null), 800),
+    ) => save(sess, subj, st, pr, review, null, true), 800),
     []
   );
 
@@ -194,10 +253,11 @@ export default function RfqEditor({ kind }: { kind: RfqKind }) {
     // and reschedules, while a settled state never resaves — which would loop,
     // because a successful save updates the item arrays with their new ids.
     dirty.current = false;
-    autosave(persist, currentId, subject, stage, prItems, reviewItems);
+    autosave(persist, session.current, subject, stage, prItems, reviewItems);
   }, [subject, stage, prItems, reviewItems, currentId, autosave, persist]);
 
-  useEffect(() => () => autosave.cancel(), [autosave]);
+  // Leaving the tab: write the last edits instead of dropping them.
+  useEffect(() => () => autosave.flush(), [autosave]);
 
   function touch() { dirty.current = true; }
 
@@ -207,14 +267,14 @@ export default function RfqEditor({ kind }: { kind: RfqKind }) {
     pr: ItemDraft[]; review: ItemDraft[];
   }) {
     loading.current = true;
-    autosave.cancel();
+    // Save what was typed in the last 800 ms, to the RFQ it was typed in.
+    autosave.flush();
     dirty.current = false;
-    knownPrIds.current = next.pr.map((x) => x.id).filter((x): x is string => !!x);
-    knownReviewIds.current = next.review.map((x) => x.id).filter((x): x is string => !!x);
+    session.current = newSession(next.id, next.pr, next.review);
     setCurrentId(next.id);
     setStage(next.stage);
     setSubject(next.subject);
-    setPrItems(next.pr.length ? next.pr : [{ ...BLANK }]);
+    setPrItems(next.pr.length ? next.pr : [blankItem()]);
     setReviewItems(next.review);
     setPreview(null);
     setRecipients("");
@@ -224,7 +284,7 @@ export default function RfqEditor({ kind }: { kind: RfqKind }) {
   }
 
   function newRfq() {
-    resetEditor({ id: null, stage: "pr", subject: "", pr: [{ ...BLANK }], review: [] });
+    resetEditor({ id: null, stage: "pr", subject: "", pr: [blankItem()], review: [] });
   }
 
   async function openRfq(id: string) {
@@ -257,17 +317,20 @@ export default function RfqEditor({ kind }: { kind: RfqKind }) {
     }
     const copy = prItems.map((it, i) => ({
       ...it,
-      id: reviewItems[i]?.id, // keep review ids by position; undefined → insert
+      // Keep the review line at this position (and its supplier quotes);
+      // a new position is a new line.
+      key: reviewItems[i]?.key ?? crypto.randomUUID(),
+      id: reviewItems[i]?.id,
     }));
     const subj = subject.trim() === "" ? todaySubject() : subject;
     const sentAt = new Date().toISOString();
-    autosave.cancel();
+    autosave.cancel(); // this save includes those edits
     dirty.current = false;
     setStage("review");
     setSubject(subj);
     setReviewItems(copy);
     setPreview(null);
-    await persist(currentId, subj, "review", prItems, copy, sentAt);
+    await persist(session.current, subj, "review", prItems, copy, sentAt);
   }
 
   async function deleteRfq(id: string) {
@@ -379,7 +442,7 @@ export default function RfqEditor({ kind }: { kind: RfqKind }) {
           <SaveIndicator
             state={saveState}
             error={saveError}
-            onRetry={() => persist(currentId, subject, stage, prItems, reviewItems, null)}
+            onRetry={() => persist(session.current, subject, stage, prItems, reviewItems, null, true)}
           />
           {currentId && reviewed && (
             <Link href={`/compare/${kind}?rfq=${currentId}`} className="btn-ghost text-sm ml-auto">
@@ -560,7 +623,7 @@ function ReadOnlyItems({ items, isMaterial }: { items: ItemDraft[]; isMaterial: 
         </thead>
         <tbody>
           {items.map((it, i) => (
-            <tr key={it.id ?? i}>
+            <tr key={it.key}>
               <td>Item {i + 1}</td>
               {isMaterial ? (<>
                 <td>{it.materialType}</td><td>{it.thicknessRaw}</td>
@@ -590,7 +653,7 @@ function ItemEditor({
     <>
       <div className="space-y-2">
         {items.map((it, i) => (
-          <div key={it.id ?? `new-${i}`} className="card">
+          <div key={it.key} className="card">
             <div className="flex gap-2 flex-wrap items-end">
               <span className="text-sm font-bold w-14 pb-2">Item {i + 1}</span>
               {isMaterial ? (
@@ -645,7 +708,7 @@ function ItemEditor({
           </div>
         ))}
       </div>
-      <button onClick={() => onChange([...items, { ...BLANK }])} className="btn-ghost text-sm">
+      <button onClick={() => onChange([...items, blankItem()])} className="btn-ghost text-sm">
         + Add item
       </button>
     </>
